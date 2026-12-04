@@ -1,0 +1,98 @@
+name: Load test
+
+# Runs the k6 load test against the Docker Compose stack on a GitHub-hosted
+# runner and publishes the k6 summary to the run page.
+on:
+  workflow_dispatch:
+    inputs:
+      vus:
+        description: Virtual users at steady state
+        default: '50'
+      duration:
+        description: Steady-state duration
+        default: '60s'
+  push:
+    paths:
+      - 'load-test/**'
+      - '.github/workflows/load-test.yml'
+
+jobs:
+  k6:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Start services
+        run: docker compose up --build -d rabbitmq printing-service resupply-service
+
+      - name: Wait for printing-service and resupply-service to be healthy
+        run: |
+          for port in 8081 8082; do
+            for i in $(seq 1 60); do
+              if curl -fs "http://localhost:$port/actuator/health" | grep -q '"status":"UP"'; then
+                echo "service on $port is UP"; break
+              fi
+              if [ "$i" = 60 ]; then echo "service on $port did not become healthy"; docker compose logs; exit 1; fi
+              sleep 2
+            done
+          done
+
+      - name: Run k6
+        run: |
+          docker compose --profile loadtest run --rm -T \
+            -e VUS=${{ github.event.inputs.vus || '50' }} \
+            -e DURATION=${{ github.event.inputs.duration || '60s' }} \
+            k6 | tee k6-output.txt
+
+      - name: Publish summary
+        if: always()
+        run: |
+          S=load-test/results/summary.json
+          m() { jq -r "$1" "$S"; }
+          {
+            echo "## k6: POST /tickets"
+            echo
+            echo "Runner: GitHub-hosted \`ubuntu-latest\` ($(nproc) vCPU, $(free -g | awk '/Mem:/{print $2}') GB RAM), services via Docker Compose."
+            echo
+            if [ -f "$S" ]; then
+              echo "| metric | value |"
+              echo "|---|---|"
+              echo "| requests | $(m '.metrics.http_reqs.values.count') |"
+              echo "| throughput (req/s) | $(m '.metrics.http_reqs.values.rate | . * 10 | round / 10') |"
+              echo "| p50 latency (ms) | $(m '.metrics.http_req_duration.values.med | . * 100 | round / 100') |"
+              echo "| p95 latency (ms) | $(m '.metrics.http_req_duration.values["p(95)"] | . * 100 | round / 100') |"
+              echo "| p99 latency (ms) | $(m '.metrics.http_req_duration.values["p(99)"] | . * 100 | round / 100') |"
+              echo "| p95 printed / 200 (ms) | $(m '.metrics.latency_printed_200.values["p(95)"] // "n/a"') |"
+              echo "| p95 rejected / 409 (ms) | $(m '.metrics.latency_rejected_409.values["p(95)"] // "n/a"') |"
+              echo "| printed (200) | $(m '.metrics.tickets_printed.values.count // 0') |"
+              echo "| rejected (409) | $(m '.metrics.tickets_rejected_409.values.count // 0') |"
+              echo "| failed (not 200/409) | $(m '.metrics.http_req_failed.values.rate * 100 | . * 100 | round / 100')% |"
+              echo "| max VUs | $(m '.metrics.vus_max.values.max') |"
+            fi
+            echo
+            echo '<details><summary>k6 text summary</summary>'
+            echo
+            echo '```'
+            cat load-test/results/summary.txt 2>/dev/null || tail -n 80 k6-output.txt
+            echo '```'
+            echo '</details>'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload k6 summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: k6-summary
+          path: |
+            load-test/results/summary.json
+            load-test/results/summary.txt
+            k6-output.txt
+
+      - name: Dump service logs on failure
+        if: failure()
+        run: docker compose logs
+
+      - name: Stop services
+        if: always()
+        run: docker compose down -v

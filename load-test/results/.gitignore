@@ -1,0 +1,3 @@
+# k6 writes summary.json here; results are recorded in the README instead
+*
+!.gitignore
