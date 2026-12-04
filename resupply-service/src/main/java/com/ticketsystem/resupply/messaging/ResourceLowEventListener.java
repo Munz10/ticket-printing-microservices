@@ -69,8 +69,11 @@ public class ResourceLowEventListener {
             }
             registry.counter("resupply_refills_total", "resource", resource, "outcome", "success").increment();
         } catch (RestClientException e) {
-            log.warn("Could not reach printing-service to refill {}: {}", event.getResource(), e.getMessage());
+            log.warn("Refill attempt for {} failed (eventId={}): {}", event.getResource(), eventId, e.getMessage());
             registry.counter("resupply_refills_total", "resource", resource, "outcome", "failed").increment();
+            // Rethrow so the listener container retries with backoff and, once
+            // attempts are exhausted, dead-letters the message instead of losing it.
+            throw e;
         }
     }
 }

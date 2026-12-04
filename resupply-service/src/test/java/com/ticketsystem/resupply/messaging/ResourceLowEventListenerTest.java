@@ -12,6 +12,7 @@ import java.time.Instant;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.*;
 
@@ -78,14 +79,12 @@ class ResourceLowEventListenerTest {
     }
 
     @Test
-    void doesNotMarkEventProcessedWhenRefillFails() {
+    void rethrowsAndDoesNotMarkEventProcessedWhenRefillFails() {
         when(client.refillToner()).thenThrow(new ResourceAccessException("connection refused"));
 
-        try {
-            listener.handle(event("fail-1", ResourceLowEvent.Resource.TONER));
-        } catch (RuntimeException ignored) {
-            // failure handling (swallow vs. rethrow for retry) is covered separately
-        }
+        // Rethrown so the container can retry with backoff and then dead-letter
+        assertThrows(ResourceAccessException.class,
+                () -> listener.handle(event("fail-1", ResourceLowEvent.Resource.TONER)));
 
         assertFalse(store.isProcessed("fail-1"));
         assertEquals(1.0, registry.counter("resupply_refills_total", "resource", "toner", "outcome", "failed").count());

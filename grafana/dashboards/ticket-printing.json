@@ -157,6 +157,29 @@
           "refId": "A"
         }
       ]
+    },
+    {
+      "id": 8,
+      "title": "Dead-lettered & duplicate events (total)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 24 },
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "fieldConfig": {
+        "defaults": { "unit": "short" },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "sum by (resource) (resupply_dead_lettered_total)",
+          "legendFormat": "dead-lettered - {{resource}}",
+          "refId": "A"
+        },
+        {
+          "expr": "sum by (resource) (resupply_duplicate_events_total)",
+          "legendFormat": "duplicate skipped - {{resource}}",
+          "refId": "B"
+        }
+      ]
     }
   ]
 }
