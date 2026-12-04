@@ -7,6 +7,9 @@ import org.springframework.stereotype.Component;
 
 /**
  * Publishes ResourceLowEvent messages to the resource-events exchange.
+ * Each event gets a unique eventId, which is also set as the AMQP
+ * message-id so consumers (and tools like the management UI) can
+ * deduplicate without parsing the body.
  */
 @Component
 public class ResourceEventPublisher {
@@ -20,14 +23,19 @@ public class ResourceEventPublisher {
     }
 
     public void publishTonerLow(int currentLevel) {
-        log.info("Publishing toner low event (level={})", currentLevel);
-        rabbitTemplate.convertAndSend(RabbitMQConfig.RESOURCE_EVENTS_EXCHANGE, RabbitMQConfig.TONER_LOW_ROUTING_KEY,
-                new ResourceLowEvent(ResourceLowEvent.Resource.TONER, currentLevel));
+        publish(RabbitMQConfig.TONER_LOW_ROUTING_KEY, ResourceLowEvent.of(ResourceLowEvent.Resource.TONER, currentLevel));
     }
 
     public void publishPaperLow(int currentLevel) {
-        log.info("Publishing paper low event (level={})", currentLevel);
-        rabbitTemplate.convertAndSend(RabbitMQConfig.RESOURCE_EVENTS_EXCHANGE, RabbitMQConfig.PAPER_LOW_ROUTING_KEY,
-                new ResourceLowEvent(ResourceLowEvent.Resource.PAPER, currentLevel));
+        publish(RabbitMQConfig.PAPER_LOW_ROUTING_KEY, ResourceLowEvent.of(ResourceLowEvent.Resource.PAPER, currentLevel));
+    }
+
+    private void publish(String routingKey, ResourceLowEvent event) {
+        log.info("Publishing {} low event (eventId={}, level={})",
+                event.getResource(), event.getEventId(), event.getCurrentLevel());
+        rabbitTemplate.convertAndSend(RabbitMQConfig.RESOURCE_EVENTS_EXCHANGE, routingKey, event, message -> {
+            message.getMessageProperties().setMessageId(event.getEventId());
+            return message;
+        });
     }
 }

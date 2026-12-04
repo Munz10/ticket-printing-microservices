@@ -1,5 +1,6 @@
 package com.ticketsystem.resupply.messaging;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.amqp.core.Binding;
 import org.springframework.amqp.core.BindingBuilder;
 import org.springframework.amqp.core.Queue;
@@ -34,7 +35,8 @@ public class RabbitMQConfig {
     }
 
     @Bean
-    public MessageConverter jsonMessageConverter() {
-        return new Jackson2JsonMessageConverter();
+    public MessageConverter jsonMessageConverter(ObjectMapper objectMapper) {
+        // Spring Boot's ObjectMapper: handles java.time (occurredAt) and ignores unknown fields
+        return new Jackson2JsonMessageConverter(objectMapper);
     }
 }
