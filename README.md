@@ -1,169 +1,215 @@
 # Ticket Printing Platform
 
 [![CI](https://github.com/Munz10/ticket-printing-microservices/actions/workflows/ci.yml/badge.svg)](https://github.com/Munz10/ticket-printing-microservices/actions/workflows/ci.yml)
+[![Load test](https://github.com/Munz10/ticket-printing-microservices/actions/workflows/load-test.yml/badge.svg)](https://github.com/Munz10/ticket-printing-microservices/actions/workflows/load-test.yml)
 
-A small platform of independently deployable Spring Boot services that model
-a resource-constrained ticket printer: a printing machine with finite
-toner/paper, a resupply system that reacts to low-resource alerts, and a
-load generator that keeps the machine busy. Services communicate over REST
-and RabbitMQ, ship as Docker images, and expose Prometheus metrics.
+An event-driven backend of independently deployable Spring Boot services that
+model a resource-constrained ticket printer: a printing machine with finite
+toner/paper, a resupply service that reacts to low-resource events over
+RabbitMQ, and a load generator that keeps the machine busy.
 
-## Architecture
+The interesting part is the messaging path: events carry an **idempotency
+key** so duplicate deliveries never double-refill, failed refills are
+**retried with exponential backoff** and then **dead-lettered** instead of
+lost, and the whole publish → consume → refill flow is covered by
+**Testcontainers integration tests** against a real broker in CI. A **k6**
+load test measures `POST /tickets` under concurrency.
 
-```
-passenger-service ---HTTP--> printing-service ---RabbitMQ--> resupply-service
-   (load generator)         (machine state)      (resource     |
-                                  ^                low events)  |
-                                  |__________________HTTP_______|
-                                       (refill toner/paper)
-```
+**Stack:** Java 17 · Spring Boot 2.7 · Spring AMQP / RabbitMQ · Micrometer ·
+Prometheus · Grafana · Docker Compose · JUnit 5 · Testcontainers · k6 ·
+GitHub Actions
 
-## Services
+## Quickstart
 
-### `printing-service`
-Spring Boot REST API that owns the machine state (toner level, paper level,
-tickets printed) in memory.
-
-Endpoints:
-- `POST /tickets?type=ECONOMY|BUSINESS|FIRST_CLASS|VIP_PREMIUM` — print a ticket
-  (consumes toner/paper, returns `409 Conflict` if not enough resources,
-  `400 Bad Request` for an unknown `type`)
-- `GET /status` — current toner/paper levels and tickets printed
-- `POST /refill/toner` — refill toner to full
-- `POST /refill/paper` — add one pack of paper (capped at full tray)
-
-Run it:
-```bash
-cd printing-service
-./mvnw spring-boot:run
-```
-
-Try it:
-```bash
-curl http://localhost:8081/status
-curl -X POST "http://localhost:8081/tickets?type=BUSINESS"
-curl -X POST http://localhost:8081/refill/toner
-```
-
-### `resupply-service`
-Listens for "resource low" events published by `printing-service` over
-RabbitMQ and calls `/refill/toner` or `/refill/paper` on it in response,
-keeping the printer stocked without any polling.
-
-Run it (with `printing-service` and RabbitMQ already running):
-```bash
-cd resupply-service
-./mvnw spring-boot:run
-```
-
-Configuration (`src/main/resources/application.properties`):
-- `printing-service.base-url` — where to find printing-service
-  (overridable via `PRINTING_SERVICE_URL` env var)
-- `spring.rabbitmq.*` — RabbitMQ connection settings
-  (overridable via `RABBITMQ_HOST`, `RABBITMQ_PORT`, `RABBITMQ_USERNAME`,
-  `RABBITMQ_PASSWORD` env vars)
-
-### `passenger-service`
-Load generator that simulates passengers arriving at random and requesting a
-ticket. On a fixed interval it calls `POST /tickets` on `printing-service`
-with a random ticket type, logging the result (and tolerating `409 Conflict`
-responses when resources are unavailable).
-
-Run it (with `printing-service` already running):
-```bash
-cd passenger-service
-./mvnw spring-boot:run
-```
-
-Configuration (`src/main/resources/application.properties`):
-- `printing-service.base-url` — where to find printing-service
-  (overridable via `PRINTING_SERVICE_URL` env var)
-- `passenger.request-interval-ms` — how often a ticket is requested
-  (overridable via `PASSENGER_REQUEST_INTERVAL_MS` env var)
-
-## Event-driven architecture
-
-`printing-service` and `resupply-service` communicate asynchronously via
-RabbitMQ instead of HTTP polling:
-
-- `printing-service` declares a topic exchange named `resource-events`.
-  Whenever toner or paper drops to/below its minimum level (and wasn't
-  already flagged), it publishes a `ResourceLowEvent` with routing key
-  `resource.toner.low` or `resource.paper.low`. The notification is
-  edge-triggered — it fires once per depletion and only fires again after
-  the resource is refilled.
-- `resupply-service` declares a queue (`resupply.resource-events`) bound to
-  that exchange with the pattern `resource.*.low`, and a `@RabbitListener`
-  reacts to each event by calling the corresponding refill endpoint on
-  `printing-service`.
-- The RabbitMQ management UI is available at http://localhost:15672
-  (default credentials `guest`/`guest`) when running via Docker Compose.
-- If the broker is briefly unavailable when `printing-service` tries to
-  publish a low-resource event, the print request still succeeds — the
-  failure is only logged and recorded as a metric (see below).
-
-## Monitoring
-
-Every service exposes Actuator endpoints, including `/actuator/prometheus`
-with Micrometer-formatted metrics
-(`management.endpoints.web.exposure.include=health,info,prometheus`).
-A `prometheus` service (config in [`prometheus/prometheus.yml`](prometheus/prometheus.yml))
-scrapes all three services every 5 seconds when running via Docker Compose.
-
-- `printing-service` health → http://localhost:8081/actuator/health
-- `resupply-service` health → http://localhost:8082/actuator/health
-- `passenger-service` health → http://localhost:8083/actuator/health
-- Prometheus UI → http://localhost:9090
-- Grafana → http://localhost:3000 (default credentials `admin`/`admin`)
-
-In addition to the standard JVM/HTTP metrics, each service publishes a few
-domain-specific metrics:
-
-- `printing-service`:
-  - `printing_toner_level` / `printing_paper_level` — current resource gauges
-  - `printing_tickets_printed_total{type}` — tickets printed, by ticket type
-  - `printing_resource_unavailable_total` — print requests rejected with `409`
-  - `printing_resource_low_events_total{resource,outcome}` — low-resource
-    events published to RabbitMQ (`outcome=published|failed`)
-- `resupply-service`:
-  - `resupply_refills_total{resource,outcome}` — refill calls triggered by
-    incoming events (`outcome=success|failed`)
-- `passenger-service`:
-  - `passenger_tickets_requested_total{type,outcome}` — simulated ticket
-    requests (`outcome=printed|rejected|error`)
-
-## Running with Docker Compose
-
-Each service has a multi-stage `Dockerfile` (Maven build + JRE runtime).
-`docker-compose.yml` wires up `rabbitmq`, `printing-service`,
-`resupply-service`, `passenger-service` and `prometheus`, with the services
-pointed at each other via their container hostnames.
+Requires Docker.
 
 ```bash
+git clone https://github.com/Munz10/ticket-printing-microservices.git
+cd ticket-printing-microservices
 docker compose up --build
 ```
 
-- `printing-service` → http://localhost:8081
-- `resupply-service` → http://localhost:8082 (no public endpoints yet, just consumes events)
-- `passenger-service` → http://localhost:8083 (no public endpoints yet, just generates load)
-- RabbitMQ management UI → http://localhost:15672 (`guest`/`guest`)
-- Prometheus UI → http://localhost:9090
-- Grafana → http://localhost:3000 (`admin`/`admin`)
+| What | Where |
+|---|---|
+| printing-service API | http://localhost:8081 (`/tickets`, `/status`) |
+| RabbitMQ management UI | http://localhost:15672 (`guest`/`guest`) |
+| Grafana dashboard | http://localhost:3000 (`admin`/`admin`) |
+| Prometheus | http://localhost:9090 |
 
-Grafana is pre-provisioned (see [`grafana/provisioning`](grafana/provisioning)) with
-a Prometheus datasource and a "Ticket Printing" dashboard
-([`grafana/dashboards/ticket-printing.json`](grafana/dashboards/ticket-printing.json))
-covering toner/paper levels, tickets printed by type, resource-low events,
-resupply refills and passenger request outcomes — no manual setup required.
+```bash
+curl -X POST "http://localhost:8081/tickets?type=BUSINESS"
+curl http://localhost:8081/status
+```
 
-## Continuous Integration
+Optional settings (retry attempts/backoff, load-generator rate) are listed in
+[`.env.example`](.env.example); copy it to `.env` to override them.
 
-A [GitHub Actions workflow](.github/workflows/ci.yml) builds and tests each
-service with Maven on every push and pull request to `main`, then builds
-each service's Docker image to make sure it still produces a working
-container.
+Load test (with the stack running):
 
-## Possible extensions
+```bash
+docker compose --profile loadtest run --rm k6
+```
 
-- Persist machine state in Postgres/Redis instead of in-memory
-- Publish Docker images to a registry from CI
+## Architecture
+
+```mermaid
+flowchart LR
+    P[passenger-service<br/>load generator] -- "POST /tickets" --> PS
+    K6[k6 load test] -. "POST /tickets" .-> PS
+
+    subgraph PS [printing-service]
+        M[(machine state<br/>toner / paper)]
+    end
+
+    PS -- "ResourceLowEvent<br/>eventId = idempotency key" --> X{{"resource-events<br/>topic exchange"}}
+    X -- "resource.*.low" --> Q[["resupply.resource-events"]]
+    Q --> RS
+
+    subgraph RS [resupply-service]
+        L[listener<br/>dedupe on eventId] --> R[retry 4x<br/>1s → 2s → 4s]
+    end
+
+    R -- "POST /refill/toner or /refill/paper" --> PS
+    R -- "retries exhausted:<br/>reject, no requeue" --> DLX{{"resource-events.dlx"}}
+    DLX --> DLQ[["resupply.resource-events.dlq"]]
+
+    PS & RS & P -. "/actuator/prometheus" .-> PROM[Prometheus] --> G[Grafana]
+```
+
+1. `printing-service` owns the machine state. When toner or paper crosses its
+   minimum it publishes one `ResourceLowEvent` (edge-triggered: once per
+   depletion, re-armed after a refill) to the `resource-events` topic
+   exchange, with a UUID `eventId` that is also the AMQP `message-id`.
+2. `resupply-service` consumes `resupply.resource-events`, skips any `eventId`
+   it has already processed, and calls the matching refill endpoint.
+3. A failed refill (printing-service unreachable / erroring) is retried with
+   exponential backoff. If every attempt fails, the message is rejected
+   without requeue and RabbitMQ routes it through `resource-events.dlx` to
+   `resupply.resource-events.dlq`, where it waits for inspection or replay.
+
+## Design decisions
+
+**Events over polling.** The first version had resupply-service poll
+`GET /status`. Events remove the polling load and the detection delay, and
+decouple the services: printing-service doesn't know who reacts to a
+low-resource event. Printing never depends on the broker — if a publish
+fails, the print request still succeeds and the failure is counted
+(`printing_resource_low_events_total{outcome="failed"}`).
+
+**Idempotency key on every event.** RabbitMQ delivers at-least-once: a
+consumer crash before the ack, a connection drop or a publisher retry can all
+produce the same event twice, and a second refill is a real side effect. Each
+event carries a UUID `eventId`; resupply-service records it **only after the
+refill succeeds** (so a failed attempt is still retryable) and acknowledges
+duplicates without acting. The store is a bounded in-memory window of the
+last 10,000 keys: duplicates arrive close together, so a window is enough for
+one instance. It does not survive a restart or span replicas — a shared store
+(Redis `SET NX` with a TTL, or a unique-key table) is the documented next step.
+
+**Retry in the consumer, then a DLQ — not infinite requeue.** Requeueing a
+failed message straight back to the queue turns a downstream outage into a
+hot loop. Instead the listener container retries in-process with exponential
+backoff (4 attempts: 1s, 2s, 4s; capped at 10s, configurable), and after that
+a recoverer counts the message (`resupply_dead_lettered_total`) and rejects
+it with `requeue=false`. The queue's `x-dead-letter-exchange` sends it to a
+dedicated DLQ, so nothing is silently dropped and the failure is visible on
+the Grafana dashboard. Trade-off: in-process retries hold the consumer for up
+to ~7s per failing message; for longer outages a delayed-retry queue (TTL +
+DLX back to the main queue) would free the consumer.
+
+**Test against a real broker.** Unit tests mock RabbitMQ, which can't catch
+topology mistakes (wrong DLX arguments, routing keys, JSON type headers
+between services). Integration tests start RabbitMQ with Testcontainers and
+drive the real listener container, retry policy and DLQ. They run as `*IT`
+classes under Maven Failsafe, so `mvn verify` in CI runs them on every push.
+
+**Shared JSON contract without a shared library.** Each service has its own
+copy of `ResourceLowEvent`; the consumer infers the target type from the
+listener method instead of trusting the publisher's `__TypeId__` header, and
+unknown fields are ignored, so either side can add fields without a lockstep
+deploy. Both use Spring Boot's `ObjectMapper` so `occurredAt` is ISO-8601.
+
+## Results
+
+**Load test** — `POST /tickets`, k6 ramping to 50 concurrent virtual users,
+60s steady state, no think time
+([script](load-test/tickets.js), [workflow](.github/workflows/load-test.yml)).
+
+_Pending: numbers are recorded here from the first run of the Load test
+workflow on a GitHub-hosted runner._
+
+**Tests** — run on every push and PR by the [CI workflow](.github/workflows/ci.yml):
+
+| Service | Unit tests | Integration tests (Testcontainers + RabbitMQ) |
+|---|---|---|
+| printing-service | 18 | `ResourceLowPublishingIT`: HTTP prints cross the toner minimum → exactly one event with `eventId` = `message-id` reaches the broker; no re-publish while still low |
+| resupply-service | 8 | `ResupplyFlowIT`: event → refill; duplicate `eventId` → one refill; transient failure → retried, succeeds; persistent failure → retried 3x, lands on the DLQ, `resupply_dead_lettered_total` +1 |
+| passenger-service | 3 | — |
+
+## Services
+
+### `printing-service` (port 8081)
+Owns the machine state (toner level, paper level, tickets printed) in memory,
+guarded by a lock.
+
+- `POST /tickets?type=ECONOMY|BUSINESS|FIRST_CLASS|VIP_PREMIUM` — print a
+  ticket (consumes toner/paper; `409 Conflict` if not enough resources,
+  `400 Bad Request` for an unknown `type`)
+- `GET /status` — current toner/paper levels and tickets printed
+- `POST /refill/toner` — refill toner to full
+- `POST /refill/paper` — add one pack of paper (capped at a full tray)
+
+### `resupply-service` (port 8082)
+Consumes `ResourceLowEvent`s and calls `/refill/toner` or `/refill/paper`,
+with idempotency, retry and dead-lettering as described above. No public
+endpoints besides Actuator.
+
+Configuration: `PRINTING_SERVICE_URL`, `RABBITMQ_HOST|PORT|USERNAME|PASSWORD`,
+`RESUPPLY_RETRY_MAX_ATTEMPTS` (default 4), `RESUPPLY_RETRY_INITIAL_INTERVAL`
+(default `1s`), `resupply.idempotency.max-tracked-events` (default 10000).
+
+### `passenger-service` (port 8083)
+Load generator: on a fixed interval (`PASSENGER_REQUEST_INTERVAL_MS`, default
+2000) it requests a random ticket type from printing-service and records the
+outcome, tolerating `409 Conflict`.
+
+## Observability
+
+Every service exposes `/actuator/health` and `/actuator/prometheus`;
+Prometheus scrapes them every 5s, and Grafana is pre-provisioned with a
+"Ticket Printing" dashboard ([JSON](grafana/dashboards/ticket-printing.json)).
+
+| Metric | Service | Meaning |
+|---|---|---|
+| `printing_toner_level`, `printing_paper_level` | printing | current resource gauges |
+| `printing_tickets_printed_total{type}` | printing | tickets printed by type |
+| `printing_resource_unavailable_total` | printing | print requests rejected with 409 |
+| `printing_resource_low_events_total{resource,outcome}` | printing | events published (`published`/`failed`) |
+| `resupply_refills_total{resource,outcome}` | resupply | refill attempts (`success`/`failed`, per attempt) |
+| `resupply_duplicate_events_total{resource}` | resupply | duplicate events skipped by idempotency check |
+| `resupply_dead_lettered_total{resource}` | resupply | events sent to the DLQ after retries were exhausted |
+| `passenger_tickets_requested_total{type,outcome}` | passenger | simulated requests (`printed`/`rejected`/`error`) |
+
+## Running without Docker Compose
+
+Each service runs on its own with `./mvnw spring-boot:run` (RabbitMQ on
+`localhost:5672` is needed by printing-service and resupply-service).
+`./mvnw test` runs the unit tests; `./mvnw verify` also runs the
+Testcontainers integration tests and therefore needs a running Docker daemon.
+
+> Upgrading an existing deployment: `resupply.resource-events` is now
+> declared with dead-letter arguments. RabbitMQ refuses to redeclare an
+> existing queue with different arguments, so delete the old queue (or run
+> `docker compose down -v`) before starting the new version.
+
+## Roadmap
+
+- Shared idempotency store (Redis `SET NX` + TTL) so deduplication survives
+  restarts and works across multiple resupply-service replicas
+- Delayed-retry queue (TTL + DLX) for long outages instead of in-process backoff
+- DLQ replay tooling (re-publish selected messages after a fix) and an alert
+  on `resupply_dead_lettered_total`
+- Publisher confirms + transactional outbox so an event can't be lost between
+  the state change and the publish
+- Persist machine state in Postgres instead of in memory
+- Publish images to a registry from CI

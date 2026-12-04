@@ -27,6 +27,8 @@ services:
     environment:
       PRINTING_SERVICE_URL: http://printing-service:8081
       RABBITMQ_HOST: rabbitmq
+      RESUPPLY_RETRY_MAX_ATTEMPTS: ${RESUPPLY_RETRY_MAX_ATTEMPTS:-4}
+      RESUPPLY_RETRY_INITIAL_INTERVAL: ${RESUPPLY_RETRY_INITIAL_INTERVAL:-1s}
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -39,6 +41,7 @@ services:
       - "8083:8083"
     environment:
       PRINTING_SERVICE_URL: http://printing-service:8081
+      PASSENGER_REQUEST_INTERVAL_MS: ${PASSENGER_REQUEST_INTERVAL_MS:-2000}
     depends_on:
       printing-service:
         condition: service_started
