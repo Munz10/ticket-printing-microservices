@@ -28,7 +28,9 @@ jobs:
           cache: maven
           cache-dependency-path: ${{ matrix.service }}/pom.xml
 
-      - name: Build and test
+      # verify = unit tests (surefire) + Testcontainers integration tests (*IT, failsafe);
+      # the runner has Docker, so the ITs start a real RabbitMQ broker.
+      - name: Build, unit and integration tests
         working-directory: ${{ matrix.service }}
         run: ./mvnw -B verify
 
