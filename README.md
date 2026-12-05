@@ -135,8 +135,27 @@ deploy. Both use Spring Boot's `ObjectMapper` so `occurredAt` is ISO-8601.
 60s steady state, no think time
 ([script](load-test/tickets.js), [workflow](.github/workflows/load-test.yml)).
 
-_Pending: numbers are recorded here from the first run of the Load test
-workflow on a GitHub-hosted runner._
+| Metric | Result |
+|---|---|
+| p95 latency | **19.64 ms** (p50 2.9 ms, p99 27.8 ms) |
+| Throughput | **7,667 req/s** (613,369 requests in 80s incl. ramp) |
+| Errors (not 200/409) | 0% |
+| p95 by outcome | 200 printed: 19.76 ms · 409 rejected: 19.63 ms |
+| Outcomes | 81,223 printed (200) · 532,146 rejected (409) |
+
+Measured on a GitHub-hosted `ubuntu-latest` runner (4 vCPU, 15 GB RAM) with
+the services, RabbitMQ and k6 all running on that one machine via Docker
+Compose ([run](https://github.com/Munz10/ticket-printing-microservices/actions/runs/47525400149)).
+Treat it as a reproducible baseline, not a production capacity figure.
+
+What the numbers say: the HTTP path stays fast and error-free at 50
+concurrent clients, and a print costs the same as a rejection, because both
+are a short critical section on the in-memory machine state. At this rate,
+though, the single simulated machine drains in a few requests, so 87% of
+requests get `409` while refills arrive one event at a time (about 1,000
+tickets/s are actually printed). That throughput is limited by the resupply
+loop, not the API. Batching refills or modeling several machines is on the
+roadmap.
 
 **Tests** — run on every push and PR by the [CI workflow](.github/workflows/ci.yml):
 
@@ -211,5 +230,7 @@ Testcontainers integration tests and therefore needs a running Docker daemon.
   on `resupply_dead_lettered_total`
 - Publisher confirms + transactional outbox so an event can't be lost between
   the state change and the publish
+- Multiple machines / batched refills, so printed-ticket throughput is not
+  capped by one machine draining between refill events
 - Persist machine state in Postgres instead of in memory
 - Publish images to a registry from CI
