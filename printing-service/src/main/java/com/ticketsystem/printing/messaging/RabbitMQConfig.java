@@ -1,5 +1,6 @@
 package com.ticketsystem.printing.messaging;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.amqp.core.TopicExchange;
 import org.springframework.amqp.support.converter.Jackson2JsonMessageConverter;
 import org.springframework.amqp.support.converter.MessageConverter;
@@ -19,7 +20,9 @@ public class RabbitMQConfig {
     }
 
     @Bean
-    public MessageConverter jsonMessageConverter() {
-        return new Jackson2JsonMessageConverter();
+    public MessageConverter jsonMessageConverter(ObjectMapper objectMapper) {
+        // Reuse Spring Boot's ObjectMapper so java.time types (occurredAt) are
+        // written as ISO-8601 strings and unknown fields are ignored on read.
+        return new Jackson2JsonMessageConverter(objectMapper);
     }
 }
