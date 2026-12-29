@@ -10,6 +10,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.amqp.AmqpException;
 
+import java.time.Duration;
+
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
@@ -24,7 +26,7 @@ class PrintingMachineServiceTest {
         eventPublisher = mock(ResourceEventPublisher.class);
         registry = new SimpleMeterRegistry();
         // toner=60, paper=100, full toner=100, full paper=250, min toner=10, min paper=10, pack=50
-        machine = new PrintingMachineService(eventPublisher, registry, 60, 100, 100, 250, 10, 10, 50);
+        machine = machineWith(Duration.ofHours(1), Duration.ofHours(1));
     }
 
     @Test
@@ -127,5 +129,49 @@ class PrintingMachineServiceTest {
 
         assertEquals(0, machine.getStatus().getTonerLevel());
         assertEquals(1.0, registry.counter("printing_resource_low_events_total", "resource", "toner", "outcome", "failed").count());
+    }
+
+    @Test
+    void republishesFromRejectedRequestsAfterFailedPublish() {
+        machine = machineWith(Duration.ZERO, Duration.ofHours(1));
+        doThrow(mock(AmqpException.class)).doNothing().when(eventPublisher).publishTonerLow(anyInt());
+        drainToner(); // broker down: the only event of this depletion is lost
+
+        assertThrows(ResourceUnavailableException.class, () -> machine.printTicket(TicketType.ECONOMY));
+        assertThrows(ResourceUnavailableException.class, () -> machine.printTicket(TicketType.ECONOMY));
+
+        // Sent again by the first rejection, then quiet because that one succeeded
+        verify(eventPublisher, times(2)).publishTonerLow(0);
+    }
+
+    @Test
+    void republishesWhenPublishedEventNeverLedToRefill() {
+        machine = machineWith(Duration.ofHours(1), Duration.ZERO);
+        drainToner();
+
+        assertThrows(ResourceUnavailableException.class, () -> machine.printTicket(TicketType.ECONOMY));
+
+        verify(eventPublisher, times(2)).publishTonerLow(0);
+    }
+
+    @Test
+    void doesNotRepublishBeforeTheWaitHasPassed() {
+        doThrow(mock(AmqpException.class)).when(eventPublisher).publishTonerLow(anyInt());
+        drainToner();
+
+        assertThrows(ResourceUnavailableException.class, () -> machine.printTicket(TicketType.ECONOMY));
+
+        verify(eventPublisher, times(1)).publishTonerLow(0);
+    }
+
+    private PrintingMachineService machineWith(Duration retryAfterFailure, Duration resendIfNotRefilled) {
+        return new PrintingMachineService(eventPublisher, registry, 60, 100, 100, 250, 10, 10, 50,
+                retryAfterFailure, resendIfNotRefilled);
+    }
+
+    private void drainToner() {
+        for (int i = 0; i < 3; i++) {
+            machine.printTicket(TicketType.VIP_PREMIUM);
+        }
     }
 }
