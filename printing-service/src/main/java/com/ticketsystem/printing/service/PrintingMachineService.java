@@ -13,6 +13,7 @@ import org.springframework.amqp.AmqpException;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
@@ -40,8 +41,8 @@ public class PrintingMachineService {
 
     private volatile int tonerLevel;
     private volatile int paperLevel;
-    private boolean tonerLowNotified = false;
-    private boolean paperLowNotified = false;
+    private final LowEventThrottle tonerLowEvents;
+    private final LowEventThrottle paperLowEvents;
 
     private final int fullTonerLevel;
     private final int fullPaperTray;
@@ -58,7 +59,9 @@ public class PrintingMachineService {
             @Value("${machine.paper.full}") int fullPaperTray,
             @Value("${machine.toner.minimum}") int minimumTonerLevel,
             @Value("${machine.paper.minimum}") int minimumPaperLevel,
-            @Value("${machine.paper.sheets-per-pack}") int sheetsPerPack) {
+            @Value("${machine.paper.sheets-per-pack}") int sheetsPerPack,
+            @Value("${machine.low-event.retry-after-failure}") Duration retryAfterFailure,
+            @Value("${machine.low-event.resend-if-not-refilled}") Duration resendIfNotRefilled) {
         this.eventPublisher = eventPublisher;
         this.registry = registry;
         this.tonerLevel = initialToner;
@@ -68,6 +71,8 @@ public class PrintingMachineService {
         this.minimumTonerLevel = minimumTonerLevel;
         this.minimumPaperLevel = minimumPaperLevel;
         this.sheetsPerPack = sheetsPerPack;
+        this.tonerLowEvents = new LowEventThrottle(retryAfterFailure, resendIfNotRefilled);
+        this.paperLowEvents = new LowEventThrottle(retryAfterFailure, resendIfNotRefilled);
 
         registry.gauge("printing_toner_level", this, m -> m.tonerLevel);
         registry.gauge("printing_paper_level", this, m -> m.paperLevel);
@@ -85,6 +90,8 @@ public class PrintingMachineService {
         try {
             if (!type.canPrint(tonerLevel, paperLevel)) {
                 resourceUnavailableCounter.increment();
+                // An empty machine only sees rejections, so a lost event has to be re-sent from here
+                notifyIfLow();
                 throw new ResourceUnavailableException(String.format(
                         "Cannot print %s ticket - need toner=%d, paper=%d but have toner=%d, paper=%d",
                         type.getDisplayName(), type.getTonerCost(), type.getPaperCost(), tonerLevel, paperLevel));
@@ -95,15 +102,7 @@ public class PrintingMachineService {
             int number = ticketsPrinted.incrementAndGet();
             registry.counter("printing_tickets_printed_total", "type", type.name()).increment();
 
-            // Fire-and-forget low-resource events, only once per depletion (until refilled)
-            if (tonerLevel <= minimumTonerLevel && !tonerLowNotified) {
-                tonerLowNotified = true;
-                publishLowResourceEvent("toner", () -> eventPublisher.publishTonerLow(tonerLevel));
-            }
-            if (paperLevel <= minimumPaperLevel && !paperLowNotified) {
-                paperLowNotified = true;
-                publishLowResourceEvent("paper", () -> eventPublisher.publishPaperLow(paperLevel));
-            }
+            notifyIfLow();
 
             return new Ticket(number, type, type.getBasePrice(), Instant.now());
         } finally {
@@ -112,16 +111,36 @@ public class PrintingMachineService {
     }
 
     /**
+     * Publishes a low-resource event when a level is at/below its minimum:
+     * once per depletion, then again only if the last publish failed or no
+     * refill arrived in time (see LowEventThrottle). Must hold the lock.
+     */
+    private void notifyIfLow() {
+        if (tonerLevel <= minimumTonerLevel && tonerLowEvents.isDue()) {
+            tonerLowEvents.attempted(
+                    publishLowResourceEvent("toner", () -> eventPublisher.publishTonerLow(tonerLevel)));
+        }
+        if (paperLevel <= minimumPaperLevel && paperLowEvents.isDue()) {
+            paperLowEvents.attempted(
+                    publishLowResourceEvent("paper", () -> eventPublisher.publishPaperLow(paperLevel)));
+        }
+    }
+
+    /**
      * Publishes a resource-low event, recording a metric either way. A broker
      * outage here must not fail the print request that already succeeded.
+     *
+     * @return whether the event was handed to the broker
      */
-    private void publishLowResourceEvent(String resource, Runnable publish) {
+    private boolean publishLowResourceEvent(String resource, Runnable publish) {
         try {
             publish.run();
             registry.counter("printing_resource_low_events_total", "resource", resource, "outcome", "published").increment();
+            return true;
         } catch (AmqpException e) {
             log.warn("Could not publish {} low event: {}", resource, e.getMessage());
             registry.counter("printing_resource_low_events_total", "resource", resource, "outcome", "failed").increment();
+            return false;
         }
     }
 
@@ -132,7 +151,7 @@ public class PrintingMachineService {
         lock.lock();
         try {
             tonerLevel = fullTonerLevel;
-            tonerLowNotified = false;
+            tonerLowEvents.reset();
             return currentStatus();
         } finally {
             lock.unlock();
@@ -147,7 +166,7 @@ public class PrintingMachineService {
         try {
             paperLevel = Math.min(fullPaperTray, paperLevel + sheetsPerPack);
             if (paperLevel > minimumPaperLevel) {
-                paperLowNotified = false;
+                paperLowEvents.reset();
             }
             return currentStatus();
         } finally {

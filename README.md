@@ -9,7 +9,7 @@ toner/paper, a resupply service that reacts to low-resource events over
 RabbitMQ, and a load generator that keeps the machine busy.
 
 The interesting part is the messaging path: events carry an **idempotency
-key** so duplicate deliveries never double-refill, failed refills are
+key** so duplicate deliveries are recognised and skipped, failed refills are
 **retried with exponential backoff** and then **dead-lettered** instead of
 lost, and the whole publish → consume → refill flow is covered by
 **Testcontainers integration tests** against a real broker in CI. A **k6**
@@ -77,9 +77,10 @@ flowchart LR
 ```
 
 1. `printing-service` owns the machine state. When toner or paper crosses its
-   minimum it publishes one `ResourceLowEvent` (edge-triggered: once per
-   depletion, re-armed after a refill) to the `resource-events` topic
-   exchange, with a UUID `eventId` that is also the AMQP `message-id`.
+   minimum it publishes one `ResourceLowEvent` (once per depletion, re-armed
+   after a refill) to the `resource-events` topic exchange, with a UUID
+   `eventId` that is also the AMQP `message-id`. If the publish fails, or no
+   refill arrives in time, a later ticket request sends a new event.
 2. `resupply-service` consumes `resupply.resource-events`, skips any `eventId`
    it has already processed, and calls the matching refill endpoint.
 3. A failed refill (printing-service unreachable / erroring) is retried with
@@ -96,6 +97,14 @@ low-resource event. Printing never depends on the broker — if a publish
 fails, the print request still succeeds and the failure is counted
 (`printing_resource_low_events_total{outcome="failed"}`).
 
+**Re-send a lost event instead of staying empty.** One event per depletion
+avoids an event storm, but if that event is lost the machine would reject
+every ticket forever. So while a resource stays low, ticket requests (including
+rejected ones) send a new event after 5s if the last publish failed, or after
+60s if it was published but no refill arrived, for example because it was
+dead-lettered (`machine.low-event.*`). Trade-off: if the first event was only
+slow, both are handled, which can add one extra pack of paper.
+
 **Idempotency key on every event.** RabbitMQ delivers at-least-once: a
 consumer crash before the ack, a connection drop or a publisher retry can all
 produce the same event twice, and a second refill is a real side effect. Each
@@ -105,6 +114,10 @@ duplicates without acting. The store is a bounded in-memory window of the
 last 10,000 keys: duplicates arrive close together, so a window is enough for
 one instance. It does not survive a restart or span replicas — a shared store
 (Redis `SET NX` with a TTL, or a unique-key table) is the documented next step.
+This is not exactly-once: if the service crashes between the refill and
+recording the key, or the refill succeeds but its response is lost, the refill
+runs again. That is harmless for toner (always set to full) but adds a second
+pack of paper, capped at a full tray.
 
 **Retry in the consumer, then a DLQ — not infinite requeue.** Requeueing a
 failed message straight back to the queue turns a downstream outage into a
@@ -161,7 +174,7 @@ roadmap.
 
 | Service | Unit tests | Integration tests (Testcontainers + RabbitMQ) |
 |---|---|---|
-| printing-service | 18 | `ResourceLowPublishingIT`: HTTP prints cross the toner minimum → exactly one event with `eventId` = `message-id` reaches the broker; no re-publish while still low |
+| printing-service | 21 | `ResourceLowPublishingIT`: HTTP prints cross the toner minimum → exactly one event with `eventId` = `message-id` reaches the broker; no immediate re-publish while still low |
 | resupply-service | 8 | `ResupplyFlowIT`: event → refill; duplicate `eventId` → one refill; transient failure → retried, succeeds; persistent failure → retried 3x, lands on the DLQ, `resupply_dead_lettered_total` +1 |
 | passenger-service | 3 | — |
 

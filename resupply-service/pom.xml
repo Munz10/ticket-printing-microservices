@@ -15,10 +15,10 @@
     <artifactId>resupply-service</artifactId>
     <version>0.1.0</version>
     <name>resupply-service</name>
-    <description>Polls printing-service and refills toner/paper when levels run low</description>
+    <description>Consumes low-resource events and refills toner/paper via printing-service</description>
 
     <properties>
-        <java.version>15</java.version>
+        <java.version>17</java.version>
         <testcontainers.version>1.21.4</testcontainers.version>
     </properties>
 
